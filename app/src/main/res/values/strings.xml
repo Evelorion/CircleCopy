@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">即圈即复</string>
+    <string name="assistant_service_label">即圈即复 (长按小白条屏幕取词)</string>
+    <string name="accessibility_service_label">即圈即复 · 小白条长按兼容增强</string>
+    <string name="accessibility_service_desc">仅用于在部分锁死默认数字助理的国产系统上监听底部小白条长按手势，定格当前屏幕并提取文字供您圈选复制。纯离线本地运行，绝不联网上传任何屏幕信息。</string>
+</resources>

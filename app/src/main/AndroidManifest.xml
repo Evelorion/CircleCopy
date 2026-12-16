@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@drawable/ic_launcher"
+        android:roundIcon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.CircleCopy">
+
+        <!-- 主界面：引导配置默认数字助理 & 沙盒体验 -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 方案 A 兜底：部分系统通过 ACTION_ASSIST / SEARCH_LONG_PRESS Intent 唤起默认助手 -->
+        <activity
+            android:name=".AssistEntryActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:theme="@style/Theme.CircleCopy.Transparent">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEARCH_LONG_PRESS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- 透明全屏圈选复制覆盖页（用于沙盒演示或无障碍兼容触发时承载同一套圈选 UI） -->
+        <activity
+            android:name=".OverlayCaptureActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:theme="@style/Theme.CircleCopy.Transparent" />
+
+        <!-- 方案 A 核心 1：系统级数字助理服务 (VoiceInteractionService) -->
+        <service
+            android:name=".service.CircleVoiceInteractionService"
+            android:exported="true"
+            android:label="@string/assistant_service_label"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <meta-data
+                android:name="android.voice_interaction"
+                android:resource="@xml/voice_interaction_service" />
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+        </service>
+
+        <!-- 方案 A 核心 2：会话服务 (VoiceInteractionSessionService) -->
+        <service
+            android:name=".service.CircleSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION" />
+
+        <!-- 方案 A 核心 3：满足 Android 系统 VoiceInteractionServiceInfo 强制校验的语音识别桩服务 -->
+        <service
+            android:name=".service.StubRecognitionService"
+            android:exported="true"
+            android:label="@string/assistant_service_label">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.speech"
+                android:resource="@xml/recognition_service" />
+        </service>
+
+        <!-- 可选增强：针对锁死数字助理入口的深度定制国产 ROM，提供底部小白条长按无障碍兜底 -->
+        <service
+            android:name=".service.NavBarAccessibilityService"
+            android:exported="true"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_bar_service" />
+        </service>
+
+    </application>
+
+</manifest>
