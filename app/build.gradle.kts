@@ -22,8 +22,8 @@ android {
         minSdk = 26
         // 使用 targetSdk 34 兼容 Android 8~16 全机型安装器，避免 targetSdk 35/36 强制 16KB ELF .so 拒装拦截
         targetSdk = 34
-        versionCode = 120
-        versionName = "1.2.0-ppocrv5"
+        versionCode = 121
+        versionName = "1.2.1-ppocrv5"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

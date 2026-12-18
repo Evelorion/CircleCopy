@@ -82,9 +82,9 @@ class NavBarAccessibilityService : AccessibilityService() {
             private val longPressRunnable = Runnable {
                 triggered = true
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                if (!CircleVoiceInteractionService.triggerAssistSession()) {
-                    captureScreenAndOpenOverlay()
-                }
+                // 直接使用无障碍静默截屏 + OverlayCaptureActivity（与沙盒测试完全相同的 100% 可靠截屏通路），
+                // 避免转调 VoiceInteractionService.showSession() 时系统不传截图导致外部无法识别的问题！
+                captureScreenAndOpenOverlay()
             }
 
             override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -200,13 +200,28 @@ class NavBarAccessibilityService : AccessibilityService() {
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         barHotspotView?.visibility = View.VISIBLE
-                        val hwBitmap = Bitmap.wrapHardwareBuffer(
-                            screenshot.hardwareBuffer,
-                            screenshot.colorSpace
-                        )
-                        val softCopy = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
-                        screenshot.hardwareBuffer.close()
-                        hwBitmap?.recycle()
+                        val softCopy = try {
+                            val hb = screenshot.hardwareBuffer
+                            val wrapped = try {
+                                Bitmap.wrapHardwareBuffer(hb, screenshot.colorSpace)
+                            } catch (_: Throwable) {
+                                null
+                            } ?: try {
+                                Bitmap.wrapHardwareBuffer(hb, null)
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            val copied = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                            wrapped?.recycle()
+                            copied
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            try {
+                                screenshot.hardwareBuffer.close()
+                            } catch (_: Throwable) {
+                            }
+                        }
                         launchOverlayActivity(softCopy, allTreeBlocks)
                     }
 

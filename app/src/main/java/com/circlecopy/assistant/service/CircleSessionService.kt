@@ -8,6 +8,8 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.view.HapticFeedbackConstants
@@ -26,13 +28,23 @@ class CircleSessionService : VoiceInteractionSessionService() {
 
 /**
  * 原生数字助理会话窗口：
- * 使用 onPrepareShow（系统保证在 onHandleAssist / onHandleScreenshot 之前最先触发）重置状态，
- * 避免 onShow 晚于数据回调时误清空刚收到的控件树或屏幕截图。
+ * - 若系统正常注入了 onHandleScreenshot(nonNullBitmap)，直接在当前会话内运行 PP-OCRv5；
+ * - 若手机系统未在数字助理设置中开启「使用屏幕截图」或 ROM 阉割了助理截图回调（返回 null 或超时未返回），
+ *   且用户已开启无障碍服务，则自动无缝切至无障碍静默截屏补位，确保外部唤起 100% 拿到屏幕图像！
  */
 class CircleVoiceSession(context: Context) : VoiceInteractionSession(context) {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var overlayLayout: CircleOverlayLayout? = null
     private val accumulatedTreeBlocks = mutableListOf<DetectedTextBlock>()
+    private var receivedValidScreenshot = false
+    private var fallbackTriggered = false
+
+    private val screenshotWatchdog = Runnable {
+        if (!receivedValidScreenshot && !fallbackTriggered) {
+            tryFallbackToAccessibilityCapture()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -51,7 +63,10 @@ class CircleVoiceSession(context: Context) : VoiceInteractionSession(context) {
 
     override fun onPrepareShow(args: Bundle?, showFlags: Int) {
         super.onPrepareShow(args, showFlags)
+        mainHandler.removeCallbacks(screenshotWatchdog)
         accumulatedTreeBlocks.clear()
+        receivedValidScreenshot = false
+        fallbackTriggered = false
         overlayLayout?.resetForNewSession()
     }
 
@@ -62,6 +77,8 @@ class CircleVoiceSession(context: Context) : VoiceInteractionSession(context) {
             playIntroEffect()
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         }
+        // 若 240ms 内系统仍未通过 onHandleScreenshot 注入截图，自动尝试无障碍静默截屏兜底
+        mainHandler.postDelayed(screenshotWatchdog, 240L)
     }
 
     @Suppress("DEPRECATION")
@@ -96,10 +113,35 @@ class CircleVoiceSession(context: Context) : VoiceInteractionSession(context) {
 
     override fun onHandleScreenshot(screenshot: Bitmap?) {
         super.onHandleScreenshot(screenshot)
-        overlayLayout?.updateScreenshotAndRunOcr(screenshot)
+        mainHandler.removeCallbacks(screenshotWatchdog)
+        if (screenshot != null) {
+            receivedValidScreenshot = true
+            overlayLayout?.updateScreenshotAndRunOcr(screenshot)
+        } else {
+            // 系统未传回截图（常见于未打开默认助理里的“使用屏幕截图”子开关或 ROM 限制）
+            if (!tryFallbackToAccessibilityCapture()) {
+                overlayLayout?.notifyMissingScreenshotPermission()
+            }
+        }
+    }
+
+    private fun tryFallbackToAccessibilityCapture(): Boolean {
+        if (fallbackTriggered) return true
+        if (!NavBarAccessibilityService.isRunning) {
+            overlayLayout?.notifyMissingScreenshotPermission()
+            return false
+        }
+        fallbackTriggered = true
+        // 先立刻隐藏当前助理蒙层，延迟 80ms 待蒙层彻底消失后调用无障碍抓出纯净无遮挡原屏截图
+        hide()
+        mainHandler.postDelayed({
+            NavBarAccessibilityService.triggerFallbackCapture()
+        }, 80L)
+        return true
     }
 
     override fun onHide() {
+        mainHandler.removeCallbacks(screenshotWatchdog)
         accumulatedTreeBlocks.clear()
         overlayLayout?.resetForNewSession()
         super.onHide()

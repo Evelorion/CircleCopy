@@ -30,6 +30,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 /**
  * 1:1 仿 Google Circle to Search（即圈即搜）悬浮交互容器：
@@ -51,6 +53,7 @@ class CircleOverlayLayout(
     private var rawOcrBlocks: List<DetectedTextBlock> = emptyList()
     private var filterMode: FilterMode = FilterMode.SMART_MERGED
     private var isOcrRunning = false
+    private var missingScreenshotHint = false
     private var lastOcrElapsedMs: Long = 0L
 
     private var topSafeInset: Int = dp(32)
@@ -127,6 +130,7 @@ class CircleOverlayLayout(
         rawOcrBlocks = emptyList()
         lastOcrElapsedMs = 0L
         isOcrRunning = false
+        missingScreenshotHint = false
         currentSnapshot = null
         floatingToolbar.visibility = View.GONE
         tokenPopupCard.visibility = View.GONE
@@ -145,6 +149,7 @@ class CircleOverlayLayout(
         initialTreeBlocks: List<DetectedTextBlock>
     ) {
         ocrJob?.cancel()
+        missingScreenshotHint = (screenshot == null && initialTreeBlocks.isEmpty())
         currentSnapshot = null
         floatingToolbar.visibility = View.GONE
         tokenPopupCard.visibility = View.GONE
@@ -175,10 +180,34 @@ class CircleOverlayLayout(
     fun updateScreenshotAndRunOcr(bitmap: Bitmap?) {
         canvasView.setScreenshot(bitmap)
         if (bitmap != null) {
+            missingScreenshotHint = false
             runOfflineOcrAsync(bitmap)
         } else {
             isOcrRunning = false
             updateStatusHeader()
+        }
+    }
+
+    fun notifyMissingScreenshotPermission() {
+        isOcrRunning = false
+        missingScreenshotHint = true
+        updateStatusHeader()
+    }
+
+    private suspend fun awaitCanvasSize(): Pair<Int, Int> {
+        if (canvasView.width > 0 && canvasView.height > 0) {
+            return canvasView.width to canvasView.height
+        }
+        return suspendCancellableCoroutine { cont ->
+            val task = Runnable {
+                if (cont.isActive) {
+                    val w = canvasView.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+                    val h = canvasView.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+                    cont.resume(w to h)
+                }
+            }
+            canvasView.post(task)
+            cont.invokeOnCancellation { canvasView.removeCallbacks(task) }
         }
     }
 
@@ -187,11 +216,11 @@ class CircleOverlayLayout(
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         }
         isOcrRunning = true
+        missingScreenshotHint = false
         updateStatusHeader()
         ocrJob?.cancel()
         ocrJob = scope?.launch {
-            val targetW = if (width > 0) width else resources.displayMetrics.widthPixels
-            val targetH = if (height > 0) height else resources.displayMetrics.heightPixels
+            val (targetW, targetH) = awaitCanvasSize()
             val outcome = OfflineOcrEngine.recognizeBitmap(context, bitmap, targetW, targetH)
             rawOcrBlocks = outcome.blocks
             lastOcrElapsedMs = outcome.elapsedMs
@@ -216,7 +245,8 @@ class CircleOverlayLayout(
         statusText.text = when {
             isOcrRunning && total > 0 -> "⚡ 已就绪 $total 行 · 正在精识图片文字…"
             isOcrRunning -> "⏳ 正在识别屏幕文字…"
-            total == 0 -> "未检测到可点文字"
+            total == 0 && missingScreenshotHint -> "⚠️ 未拿到屏幕截图：请开启无障碍或打开默认助理“使用屏幕截图”"
+            total == 0 -> "当前画面未检测到文字"
             else -> "✨ 点击文字即可复制 ($total 行$costTag)"
         }
         modeBadge.text = when (filterMode) {

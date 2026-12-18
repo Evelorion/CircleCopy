@@ -18,8 +18,9 @@ class AssistEntryActivity : Activity() {
         super.onCreate(savedInstanceState)
         overridePendingTransition(0, 0)
 
-        val handled = CircleVoiceInteractionService.triggerAssistSession() ||
-            NavBarAccessibilityService.triggerFallbackCapture()
+        // 优先使用 100% 必拿屏幕截图的无障碍静默截屏通道；未开启无障碍时再回退到原生数字助理会话
+        val handled = NavBarAccessibilityService.triggerFallbackCapture() ||
+            CircleVoiceInteractionService.triggerAssistSession()
 
         if (!handled) {
             startActivity(
