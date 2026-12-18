@@ -1,8 +1,16 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("kotlin-parcelize")
+}
+
+val keystoreProps = Properties()
+val keystorePropsFile = rootProject.file("key.properties")
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.reader(Charsets.UTF_8).use { keystoreProps.load(it) }
 }
 
 android {
@@ -12,31 +20,47 @@ android {
     defaultConfig {
         applicationId = "com.circlecopy.assistant"
         minSdk = 26
-        targetSdk = 36
-        versionCode = 110
-        versionName = "1.1.0-ppocrv5"
+        // 使用 targetSdk 34 兼容 Android 8~16 全机型安装器，避免 targetSdk 35/36 强制 16KB ELF .so 拒装拦截
+        targetSdk = 34
+        versionCode = 111
+        versionName = "1.1.1-ppocrv5"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
     }
 
+    packaging {
+        jniLibs {
+            // 启用传统压缩打包（extractNativeLibs=true），大幅缩减 APK 体积并消除部分 ROM 安装 native 库校验失败
+            useLegacyPackaging = true
+        }
+    }
+
     signingConfigs {
-        val localDebugStore = rootProject.file("debug.keystore")
-        if (localDebugStore.exists()) {
-            getByName("debug") {
-                storeFile = localDebugStore
-                storePassword = "android"
-                keyAlias = "androiddebugkey"
-                keyPassword = "android"
+        create("release") {
+            val storePath = (keystoreProps["storeFile"] as? String)?.takeIf { it.isNotBlank() }
+            if (storePath != null) {
+                storeFile = rootProject.file(storePath)
+                storePassword = keystoreProps["storePassword"] as? String
+                keyAlias = keystoreProps["keyAlias"] as? String
+                keyPassword = keystoreProps["keyPassword"] as? String
             }
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            val releaseSign = signingConfigs.getByName("release")
+            signingConfig = if (releaseSign.storeFile?.exists() == true) {
+                releaseSign
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

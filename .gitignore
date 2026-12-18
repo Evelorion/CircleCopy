@@ -2,6 +2,7 @@
 build/
 app/build/
 local.properties
+key.properties
 .idea/
 *.iml
 *.apk

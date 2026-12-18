@@ -28,7 +28,7 @@
 
 ## 📥 下载与手机 3 步配置
 
-1. 前往 [**GitHub Releases**](https://github.com/Evelorion/CircleCopy/releases/latest) 下载最新的 `CircleCopy-v1.1.0-ppocrv5-signed.apk` 安装到手机。
+1. 前往 [**GitHub Releases**](https://github.com/Evelorion/CircleCopy/releases/latest) 下载最新的 `CircleCopy-v1.1.1-ppocrv5-release.apk` 安装到手机。
 2. 打开「即圈即复」，点击首页 **「去设为默认助理」**，将系统的**默认数字助理应用**选为 **【即圈即复】**。
 3. **重要**：在默认数字助理设置页中，同时开启 **「使用屏幕上的文本」** 和 **「使用屏幕截图」** 两个开关。
    - 之后在任何应用界面**长按手机底部小白条**即可定格画圈复制！（也可直接在 App 首页点击 **「实测演练沙盒」** 立即体验手势与离线图片 OCR）。
