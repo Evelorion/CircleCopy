@@ -186,7 +186,13 @@ class NavBarAccessibilityService : AccessibilityService() {
         }
 
         barHotspotView?.visibility = View.INVISIBLE
+        takeScreenshotWithRetry(allTreeBlocks, retryLeft = 1)
+    }
 
+    private fun takeScreenshotWithRetry(
+        allTreeBlocks: List<DetectedTextBlock>,
+        retryLeft: Int
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -205,8 +211,15 @@ class NavBarAccessibilityService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        barHotspotView?.visibility = View.VISIBLE
-                        launchOverlayActivity(null, allTreeBlocks)
+                        // ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT = 3：系统短间隔限流时自动延迟 380ms 重试一次
+                        if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && retryLeft > 0) {
+                            mainHandler.postDelayed({
+                                takeScreenshotWithRetry(allTreeBlocks, retryLeft - 1)
+                            }, 380L)
+                        } else {
+                            barHotspotView?.visibility = View.VISIBLE
+                            launchOverlayActivity(null, allTreeBlocks)
+                        }
                     }
                 }
             )
@@ -220,12 +233,15 @@ class NavBarAccessibilityService : AccessibilityService() {
         screenshot: Bitmap?,
         treeBlocks: List<DetectedTextBlock>
     ) {
-        CapturePayloadHolder.screenshot = screenshot
-        CapturePayloadHolder.treeBlocks = treeBlocks
-        CapturePayloadHolder.isSandboxDemo = false
+        val sessionId = CapturePayloadHolder.publish(
+            screenshot = screenshot,
+            treeBlocks = treeBlocks,
+            isSandboxDemo = false
+        )
 
         val intent = Intent(this, OverlayCaptureActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            putExtra(OverlayCaptureActivity.EXTRA_SESSION_ID, sessionId)
         }
         startActivity(intent)
     }

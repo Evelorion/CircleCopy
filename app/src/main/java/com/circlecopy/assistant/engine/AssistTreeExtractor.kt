@@ -12,7 +12,7 @@ import kotlin.math.min
 
 /**
  * 0 延迟屏幕控件树文字提取器：
- * 同时支持方案 A 原生数字助理的 [AssistStructure] 以及无障碍兜底的 [AccessibilityNodeInfo]。
+ * 增强对 Jetpack Compose 合并语义节点、Flutter 语义树及复合容器 contentDescription 的完整提取。
  */
 object AssistTreeExtractor {
 
@@ -55,20 +55,16 @@ object AssistTreeExtractor {
 
                 val visibleRect = Rect(absLeft, absTop, absRight, absBottom)
                 if (!visibleRect.intersect(parentClip)) return
-                if (visibleRect.width() < 6 || visibleRect.height() < 6) return
+                if (visibleRect.width() < 5 || visibleRect.height() < 5) return
 
                 val directText = node.text?.toString()?.trim().orEmpty()
+                val descText = node.contentDescription?.toString()?.trim().orEmpty()
                 val hintText = node.hint?.trim().orEmpty()
-                val descText = if (node.childCount == 0) {
-                    node.contentDescription?.toString()?.trim().orEmpty()
-                } else {
-                    ""
-                }
 
                 val chosenText = when {
                     directText.isNotEmpty() -> directText
-                    descText.isNotEmpty() && descText.length <= 120 -> descText
-                    hintText.isNotEmpty() -> hintText
+                    descText.isNotEmpty() && (node.childCount <= 2 || visibleRect.height() < screenHeight * 0.22f) && descText.length <= 240 -> descText
+                    hintText.isNotEmpty() && node.childCount == 0 -> hintText
                     else -> ""
                 }
 
@@ -89,8 +85,7 @@ object AssistTreeExtractor {
                     )
                 }
 
-                val childCount = node.childCount
-                for (i in 0 until childCount) {
+                for (i in 0 until node.childCount) {
                     val child = node.getChildAt(i) ?: continue
                     traverse(
                         node = child,
@@ -103,7 +98,6 @@ object AssistTreeExtractor {
                 }
             }
 
-            // RootViewNode 自身的 left/top 通常是 0，基准为 windowNode 的左上角
             traverse(
                 node = rootView,
                 parentAbsLeft = winLeft - rootView.left,
@@ -134,14 +128,14 @@ object AssistTreeExtractor {
             if (!node.isVisibleToUser) return
             val rect = Rect()
             node.getBoundsInScreen(rect)
-            if (rect.intersect(screenClip) && rect.width() >= 6 && rect.height() >= 6) {
+            if (rect.intersect(screenClip) && rect.width() >= 5 && rect.height() >= 5) {
                 val directText = node.text?.toString()?.trim().orEmpty()
-                val descText = if (node.childCount == 0) {
-                    node.contentDescription?.toString()?.trim().orEmpty()
-                } else {
-                    ""
+                val descText = node.contentDescription?.toString()?.trim().orEmpty()
+                val chosen = when {
+                    directText.isNotEmpty() -> directText
+                    descText.isNotEmpty() && (node.childCount <= 2 || rect.height() < screenHeight * 0.22f) && descText.length <= 240 -> descText
+                    else -> ""
                 }
-                val chosen = directText.ifEmpty { descText }
                 if (chosen.isNotEmpty()) {
                     index++
                     rawList.add(
@@ -164,26 +158,23 @@ object AssistTreeExtractor {
         return deduplicateContainerDuplicates(rawList)
     }
 
-    /**
-     * 过滤掉父容器与子控件文字完全重复的外层冗余大框
-     */
     private fun deduplicateContainerDuplicates(blocks: List<DetectedTextBlock>): List<DetectedTextBlock> {
         if (blocks.size <= 1) return blocks
         val result = mutableListOf<DetectedTextBlock>()
         for (i in blocks.indices) {
             val current = blocks[i]
-            var hasTighterIdenticalChild = false
+            var hasTighterChild = false
             for (j in blocks.indices) {
                 if (i == j) continue
                 val other = blocks[j]
-                if (other.text == current.text && other.area < current.area * 0.92f) {
-                    if (containsMostly(current.bounds, other.bounds)) {
-                        hasTighterIdenticalChild = true
+                if (other.area < current.area * 0.9f && containsMostly(current.bounds, other.bounds)) {
+                    if (other.text == current.text || current.text.contains(other.text)) {
+                        hasTighterChild = true
                         break
                     }
                 }
             }
-            if (!hasTighterIdenticalChild) {
+            if (!hasTighterChild) {
                 result.add(current)
             }
         }
@@ -197,6 +188,6 @@ object AssistTreeExtractor {
         val bottom = min(outer.bottom, inner.bottom)
         if (right <= left || bottom <= top) return false
         val inter = (right - left) * (bottom - top)
-        return inter / max(1f, inner.width() * inner.height()) > 0.8f
+        return inter / max(1f, inner.width() * inner.height()) > 0.78f
     }
 }

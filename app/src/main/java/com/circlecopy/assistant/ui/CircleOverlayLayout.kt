@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -14,7 +15,6 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -32,8 +32,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * 完整的全屏即圈即复覆盖层容器：
- * 同时供 [VoiceInteractionSession]（原生数字助理窗口）和 [OverlayCaptureActivity]（沙盒体验 / 无障碍兼容窗口）复用。
+ * 1:1 仿 Google Circle to Search（即圈即搜）悬浮交互容器：
+ * - 点击屏幕上任意文字 -> 原位高亮该词 + 左右水滴拖动手柄 + **紧贴文字正上方直接弹出 `[ 📋 复制 | 整行 | 分词 ]` 悬浮小气泡**；
+ * - 点击气泡上的 `📋 复制` 立即复制当前选中词并退出，完全不再需要去底部抽屉点全部复制！
  */
 class CircleOverlayLayout(
     context: Context,
@@ -51,29 +52,33 @@ class CircleOverlayLayout(
     private var filterMode: FilterMode = FilterMode.SMART_MERGED
     private var isOcrRunning = false
     private var lastOcrElapsedMs: Long = 0L
-    private var showChipMode = false
-    private val selectedTokens = linkedSetOf<String>()
+
+    private var topSafeInset: Int = dp(32)
+    private var bottomSafeInset: Int = dp(20)
+    private var currentSnapshot: SelectionSnapshot? = null
+    private var isGestureDragging = false
 
     val canvasView = CircleCanvasView(context)
 
-    // 顶部悬浮操作胶囊栏
+    // 顶部极简胶囊状态栏
     private val topBar = LinearLayout(context)
     private val statusText = TextView(context)
     private val modeBadge = TextView(context)
-    private val selectAllBtn = TextView(context)
     private val closeBtn = TextView(context)
 
-    // 中部空状态轻提示（尚未画圈时的底部引导条）
+    // 底部轻提示胶囊（未选中文字时展示）
     private val guidePill = TextView(context)
 
-    // 底部结果抽屉面板
-    private val bottomSheet = LinearLayout(context)
-    private val countTitle = TextView(context)
-    private val tabEditBtn = TextView(context)
-    private val tabChipsBtn = TextView(context)
-    private val resultEditText = EditText(context)
-    private val chipScrollContainer = ScrollView(context)
-    private val chipWrapLayout = FlowChipGroup(context, dp(6), dp(6))
+    // Google 原版风格：紧贴选中文字上方的悬浮操作气泡！
+    private val floatingToolbar = LinearLayout(context)
+    private val copyPrimaryBtn = TextView(context)
+    private val expandLineBtn = TextView(context)
+    private val copyStayBtn = TextView(context)
+    private val splitWordsBtn = TextView(context)
+
+    // 按需点击「分词」时才展开的精巧分词卡片（默认隐藏，绝不干扰画面）
+    private val tokenPopupCard = LinearLayout(context)
+    private val tokenWrapGroup = FlowChipGroup(context, dp(6), dp(6))
 
     init {
         setBackgroundColor(Color.TRANSPARENT)
@@ -96,35 +101,62 @@ class CircleOverlayLayout(
         super.onDetachedFromWindow()
     }
 
+    @Suppress("DEPRECATION")
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
-        val topInset = insets.systemWindowInsetTop.coerceAtLeast(dp(28))
-        val bottomInset = insets.systemWindowInsetBottom.coerceAtLeast(dp(16))
+        topSafeInset = insets.systemWindowInsetTop.coerceAtLeast(dp(28))
+        bottomSafeInset = insets.systemWindowInsetBottom.coerceAtLeast(dp(16))
 
         (topBar.layoutParams as? LayoutParams)?.let { lp ->
-            lp.topMargin = topInset + dp(8)
+            lp.topMargin = topSafeInset + dp(8)
             topBar.layoutParams = lp
         }
         (guidePill.layoutParams as? LayoutParams)?.let { lp ->
-            lp.bottomMargin = bottomInset + dp(20)
+            lp.bottomMargin = bottomSafeInset + dp(20)
             guidePill.layoutParams = lp
         }
-        bottomSheet.setPadding(dp(16), dp(14), dp(16), bottomInset + dp(14))
+        (tokenPopupCard.layoutParams as? LayoutParams)?.let { lp ->
+            lp.bottomMargin = bottomSafeInset + dp(16)
+            tokenPopupCard.layoutParams = lp
+        }
         return super.onApplyWindowInsets(insets)
     }
 
-    /**
-     * 注入初始控件树块与屏幕截图，自动异步触发离线中文 OCR 并在完成后无缝合并
-     */
+    fun resetForNewSession() {
+        ocrJob?.cancel()
+        rawTreeBlocks = emptyList()
+        rawOcrBlocks = emptyList()
+        lastOcrElapsedMs = 0L
+        isOcrRunning = false
+        currentSnapshot = null
+        floatingToolbar.visibility = View.GONE
+        tokenPopupCard.visibility = View.GONE
+        guidePill.visibility = View.VISIBLE
+        canvasView.setScreenshot(null)
+        canvasView.setBlocks(emptyList())
+        updateStatusHeader()
+    }
+
+    fun playIntroEffect() {
+        canvasView.startIntroAnimation()
+    }
+
     fun bindCaptureData(
         screenshot: Bitmap?,
         initialTreeBlocks: List<DetectedTextBlock>
     ) {
+        ocrJob?.cancel()
+        currentSnapshot = null
+        floatingToolbar.visibility = View.GONE
+        tokenPopupCard.visibility = View.GONE
+        guidePill.visibility = View.VISIBLE
+
         canvasView.setScreenshot(screenshot)
         canvasView.startIntroAnimation()
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
 
         rawTreeBlocks = initialTreeBlocks
         rawOcrBlocks = emptyList()
+        lastOcrElapsedMs = 0L
         refreshMergedBlocks()
 
         if (screenshot != null) {
@@ -158,7 +190,6 @@ class CircleOverlayLayout(
         updateStatusHeader()
         ocrJob?.cancel()
         ocrJob = scope?.launch {
-            // 等待一帧确保 View 宽高测量完成，使 OCR 坐标严格与全屏画布 1:1 对齐
             val targetW = if (width > 0) width else resources.displayMetrics.widthPixels
             val targetH = if (height > 0) height else resources.displayMetrics.heightPixels
             val outcome = OfflineOcrEngine.recognizeBitmap(context, bitmap, targetW, targetH)
@@ -183,37 +214,37 @@ class CircleOverlayLayout(
         val total = TextMergerAndTokenizer.filterAndMerge(rawTreeBlocks, rawOcrBlocks, filterMode).size
         val costTag = if (lastOcrElapsedMs > 0L) " · PP-OCRv5 ${lastOcrElapsedMs}ms" else ""
         statusText.text = when {
-            isOcrRunning && total > 0 -> "⚡ 已秒取 $total 处 · PP-OCRv5 识别中…"
-            isOcrRunning -> "⏳ 飞桨 PP-OCRv5 端侧识别中…"
-            total == 0 -> "未检测到文字（请确认开启助理屏幕文本/截图开关）"
-            else -> "✨ 已识别 $total 处$costTag"
+            isOcrRunning && total > 0 -> "⚡ 已就绪 $total 行 · 正在精识图片文字…"
+            isOcrRunning -> "⏳ 正在识别屏幕文字…"
+            total == 0 -> "未检测到可点文字"
+            else -> "✨ 点击文字即可复制 ($total 行$costTag)"
         }
         modeBadge.text = when (filterMode) {
-            FilterMode.SMART_MERGED -> "双引擎融合"
+            FilterMode.SMART_MERGED -> "智能双引擎"
             FilterMode.TREE_ONLY -> "仅控件(${rawTreeBlocks.size})"
             FilterMode.OCR_ONLY -> "仅OCR(${rawOcrBlocks.size})"
         }
     }
 
     private fun buildUi() {
-        // 1. 全屏手势与快照画布
+        // 1. 全屏原位选字画布
         addView(
             canvasView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         )
 
-        // 2. 顶部悬浮状态与模式切换胶囊
+        // 2. 顶部迷你悬浮状态胶囊
         topBar.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = pillDrawable(Color.argb(228, 22, 27, 38), dp(24), Color.argb(70, 255, 255, 255))
-            setPadding(dp(14), dp(8), dp(10), dp(8))
+            background = pillDrawable(Color.argb(220, 20, 25, 36), dp(24), Color.argb(65, 255, 255, 255))
+            setPadding(dp(14), dp(7), dp(9), dp(7))
             elevation = dp(6).toFloat()
         }
 
         statusText.apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -222,10 +253,10 @@ class CircleOverlayLayout(
 
         modeBadge.apply {
             setTextColor(Color.rgb(138, 180, 248))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
             typeface = Typeface.DEFAULT_BOLD
-            background = pillDrawable(Color.argb(45, 138, 180, 248), dp(14))
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = pillDrawable(Color.argb(42, 138, 180, 248), dp(14))
+            setPadding(dp(9), dp(4), dp(9), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -233,26 +264,13 @@ class CircleOverlayLayout(
         }
         topBar.addView(modeBadge)
 
-        selectAllBtn.apply {
-            text = "全选"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            background = pillDrawable(Color.argb(40, 255, 255, 255), dp(14))
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(6) }
-        }
-        topBar.addView(selectAllBtn)
-
         closeBtn.apply {
             text = "✕"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
-            background = pillDrawable(Color.argb(50, 255, 255, 255), dp(15))
-            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginStart = dp(6) }
+            background = pillDrawable(Color.argb(48, 255, 255, 255), dp(15))
+            layoutParams = LinearLayout.LayoutParams(dp(27), dp(27)).apply { marginStart = dp(6) }
         }
         topBar.addView(closeBtn)
 
@@ -266,333 +284,257 @@ class CircleOverlayLayout(
             }
         )
 
-        // 3. 底部未选中时的轻提示胶囊
+        // 3. 底部未选中时的轻提示条
         guidePill.apply {
-            text = "手指画圈、涂抹或点选文字即可复制"
+            text = "直接点击文字、拖水滴游标或划选即可复制"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
-            background = pillDrawable(Color.argb(225, 24, 30, 44), dp(24), Color.argb(80, 138, 180, 248))
-            setPadding(dp(20), dp(11), dp(20), dp(11))
+            background = pillDrawable(Color.argb(216, 22, 28, 42), dp(24), Color.argb(75, 138, 180, 248))
+            setPadding(dp(18), dp(10), dp(18), dp(10))
             elevation = dp(6).toFloat()
         }
         addView(
             guidePill,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(36)
+                bottomMargin = dp(32)
             }
         )
 
-        // 4. 底部结果抽屉面板（选中后弹出）
-        bottomSheet.apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            elevation = dp(12).toFloat()
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                setColor(Color.rgb(23, 27, 36))
-                cornerRadii = floatArrayOf(
-                    dp(22).toFloat(), dp(22).toFloat(),
-                    dp(22).toFloat(), dp(22).toFloat(),
-                    0f, 0f, 0f, 0f
-                )
-                setStroke(dp(1), Color.argb(55, 255, 255, 255))
-            }
-            setPadding(dp(16), dp(14), dp(16), dp(24))
-            isClickable = true
-        }
-
-        // 抽屉顶部栏：已选数量 +「整段编辑 / 分词点选」切换
-        val sheetHeader = LinearLayout(context).apply {
+        // 4. Google Circle to Search 核心悬浮操作气泡（紧贴选中文字正上方弹出！）
+        floatingToolbar.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            elevation = dp(14).toFloat()
+            background = pillDrawable(Color.rgb(28, 33, 45), dp(22), Color.argb(95, 138, 180, 248))
+            setPadding(dp(6), dp(5), dp(6), dp(5))
         }
-        countTitle.apply {
-            setTextColor(Color.rgb(226, 232, 240))
+
+        copyPrimaryBtn.apply {
+            text = "复制"
+            setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            background = pillDrawable(Color.rgb(66, 133, 244), dp(17))
+            setPadding(dp(15), dp(7), dp(15), dp(7))
         }
-        sheetHeader.addView(countTitle)
+        floatingToolbar.addView(copyPrimaryBtn)
 
-        tabEditBtn.apply {
-            text = "自由编辑"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(12), dp(5), dp(12), dp(5))
+        expandLineBtn.apply {
+            text = "整行"
+            setTextColor(Color.rgb(226, 232, 240))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
         }
-        tabChipsBtn.apply {
-            text = "分词抠取"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(12), dp(5), dp(12), dp(5))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(6) }
-        }
-        sheetHeader.addView(tabEditBtn)
-        sheetHeader.addView(tabChipsBtn)
-        bottomSheet.addView(sheetHeader)
+        floatingToolbar.addView(expandLineBtn)
 
-        // 自由编辑多行文本框（支持原生光标选词）
-        resultEditText.apply {
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            background = pillDrawable(Color.rgb(33, 39, 52), dp(12), Color.argb(40, 255, 255, 255))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            minLines = 2
-            maxLines = 5
-            gravity = Gravity.TOP or Gravity.START
-            isVerticalScrollBarEnabled = true
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
+        splitWordsBtn.apply {
+            text = "分词"
+            setTextColor(Color.rgb(226, 232, 240))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(11), dp(7), dp(11), dp(7))
         }
-        bottomSheet.addView(resultEditText)
+        floatingToolbar.addView(splitWordsBtn)
 
-        // 分词点选容器（大爆炸胶囊）
-        chipScrollContainer.apply {
+        copyStayBtn.apply {
+            text = "连续复制"
+            setTextColor(Color.rgb(168, 202, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(11), dp(7), dp(12), dp(7))
+        }
+        floatingToolbar.addView(copyStayBtn)
+
+        addView(
+            floatingToolbar,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.TOP or Gravity.START
+            }
+        )
+
+        // 5. 可选的分词快抠浮卡（只有用户主动点气泡上的「分词」时才展开，点词直接复制！）
+        tokenPopupCard.apply {
+            orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            background = pillDrawable(Color.rgb(33, 39, 52), dp(12), Color.argb(40, 255, 255, 255))
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            elevation = dp(15).toFloat()
+            background = pillDrawable(Color.argb(244, 23, 28, 40), dp(20), Color.argb(70, 255, 255, 255))
+            setPadding(dp(14), dp(12), dp(14), dp(14))
+            isClickable = true
+        }
+        val tokenHeader = TextView(context).apply {
+            text = "点击任意词片直接复制："
+            setTextColor(Color.rgb(168, 202, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        tokenPopupCard.addView(tokenHeader)
+
+        val tokenScroll = ScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(124)
-            ).apply { topMargin = dp(10) }
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
             addView(
-                chipWrapLayout,
+                tokenWrapGroup,
                 ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             )
         }
-        bottomSheet.addView(chipScrollContainer)
-
-        // 底部动作按钮行
-        val actionRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(12) }
-        }
-
-        val clearBtn = createActionButton(
-            label = "重选",
-            bgColor = Color.rgb(44, 51, 66),
-            textColor = Color.rgb(210, 218, 230),
-            weight = 0.8f
-        ) {
-            selectedTokens.clear()
-            canvasView.clearSelection()
-        }
-
-        val copyStayBtn = createActionButton(
-            label = "仅复制",
-            bgColor = Color.rgb(48, 69, 108),
-            textColor = Color.rgb(168, 202, 255),
-            weight = 1f,
-            marginStartDp = 8
-        ) {
-            copyCurrentText(closeAfter = false)
-        }
-
-        val copyExitBtn = createActionButton(
-            label = "复制并退出",
-            bgColor = Color.rgb(66, 133, 244),
-            textColor = Color.WHITE,
-            weight = 1.5f,
-            marginStartDp = 8,
-            bold = true
-        ) {
-            copyCurrentText(closeAfter = true)
-        }
-
-        actionRow.addView(clearBtn)
-        actionRow.addView(copyStayBtn)
-        actionRow.addView(copyExitBtn)
-        bottomSheet.addView(actionRow)
+        tokenPopupCard.addView(tokenScroll)
 
         addView(
-            bottomSheet,
+            tokenPopupCard,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.BOTTOM
+                marginStart = dp(14)
+                marginEnd = dp(14)
+                bottomMargin = dp(32)
             }
         )
-
-        refreshTabStyles()
     }
 
     private fun bindInteractions() {
         closeBtn.setOnClickListener { onDismissRequest() }
 
-        selectAllBtn.setOnClickListener {
-            canvasView.selectAll()
-        }
-
         modeBadge.setOnClickListener {
             filterMode = when (filterMode) {
-                FilterMode.SMART_MERGED -> FilterMode.TREE_ONLY
-                FilterMode.TREE_ONLY -> FilterMode.OCR_ONLY
-                FilterMode.OCR_ONLY -> FilterMode.SMART_MERGED
+                FilterMode.SMART_MERGED -> FilterMode.OCR_ONLY
+                FilterMode.OCR_ONLY -> FilterMode.TREE_ONLY
+                FilterMode.TREE_ONLY -> FilterMode.SMART_MERGED
             }
             refreshMergedBlocks()
-        }
-
-        tabEditBtn.setOnClickListener {
-            showChipMode = false
-            refreshTabStyles()
-        }
-
-        tabChipsBtn.setOnClickListener {
-            showChipMode = true
-            rebuildTokenChips(resultEditText.text?.toString().orEmpty())
-            refreshTabStyles()
         }
 
         canvasView.onEmptyAreaTapped = {
             onDismissRequest()
         }
 
-        canvasView.onSelectionChanged = { selectedBlocks ->
-            if (selectedBlocks.isEmpty()) {
-                selectedTokens.clear()
-                bottomSheet.visibility = View.GONE
+        // 拖动水滴手柄或手指划选过程中暂时隐藏悬浮气泡以免挡住手指视线，松手立刻弹出定位！
+        canvasView.onGestureActiveChanged = { dragging ->
+            isGestureDragging = dragging
+            if (dragging) {
+                floatingToolbar.visibility = View.GONE
+                tokenPopupCard.visibility = View.GONE
+            } else {
+                positionFloatingToolbar(currentSnapshot)
+            }
+        }
+
+        canvasView.onSelectionChanged = { snapshot ->
+            currentSnapshot = snapshot
+            tokenPopupCard.visibility = View.GONE
+            if (snapshot == null) {
+                floatingToolbar.visibility = View.GONE
                 guidePill.visibility = View.VISIBLE
             } else {
                 guidePill.visibility = View.GONE
-                bottomSheet.visibility = View.VISIBLE
-                val ordered = TextMergerAndTokenizer.sortReadingOrder(selectedBlocks)
-                val joined = ordered.joinToString("\n") { it.text }
-                countTitle.text = "已选中 ${ordered.size} 处（${joined.length} 字）"
-                resultEditText.setText(joined)
-                resultEditText.setSelection(joined.length)
-                if (showChipMode) {
-                    rebuildTokenChips(joined)
+                expandLineBtn.visibility = if (snapshot.isWholeLine) View.GONE else View.VISIBLE
+                if (!isGestureDragging) {
+                    positionFloatingToolbar(snapshot)
                 }
             }
         }
+
+        // 点一下「复制」：立即复制选中的词并退出回原应用（原汁原味 Circle to Search 体验！）
+        copyPrimaryBtn.setOnClickListener {
+            val text = currentSnapshot?.text.orEmpty()
+            copyTextToClipboard(text, closeAfter = true)
+        }
+
+        // 点一下「连续复制」：复制当前词并留在当前画面继续点选下一个词
+        copyStayBtn.setOnClickListener {
+            val text = currentSnapshot?.text.orEmpty()
+            copyTextToClipboard(text, closeAfter = false)
+            canvasView.clearSelection()
+        }
+
+        // 点一下「整行」：将当前词扩选为整行
+        expandLineBtn.setOnClickListener {
+            canvasView.expandSelectionToWholeLine()
+        }
+
+        // 点一下「分词」：将选中句子拆成词片，点任意词片直接复制
+        splitWordsBtn.setOnClickListener {
+            val text = currentSnapshot?.text.orEmpty()
+            showQuickSplitCard(text)
+        }
     }
 
-    private fun rebuildTokenChips(sourceText: String) {
-        chipWrapLayout.removeAllViews()
-        val tokens = TextMergerAndTokenizer.tokenizeSmart(sourceText)
-        selectedTokens.retainAll(tokens.toSet())
-
-        if (tokens.isEmpty()) {
-            val emptyTv = TextView(context).apply {
-                text = "暂无可切分词组"
-                setTextColor(Color.GRAY)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            }
-            chipWrapLayout.addView(emptyTv)
+    /**
+     * 将悬浮 `[ 复制 | 整行 | 分词 ]` 气泡精准定位到选中文字的正上方（若靠近屏幕顶栏则自动翻到选中文字正下方避开水滴手柄）
+     */
+    private fun positionFloatingToolbar(snapshot: SelectionSnapshot?) {
+        if (snapshot == null) {
+            floatingToolbar.visibility = View.GONE
             return
         }
 
+        floatingToolbar.visibility = View.VISIBLE
+        floatingToolbar.measure(
+            MeasureSpec.makeMeasureSpec(width.takeIf { it > 0 } ?: 1080, MeasureSpec.AT_MOST),
+            MeasureSpec.makeMeasureSpec(height.takeIf { it > 0 } ?: 2400, MeasureSpec.AT_MOST)
+        )
+        val tbW = floatingToolbar.measuredWidth
+        val tbH = floatingToolbar.measuredHeight
+        val parentW = (width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels).toFloat()
+        val parentH = (height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels).toFloat()
+
+        val box: RectF = snapshot.boundingBox
+        val minTopAllowed = (topSafeInset + dp(56)).toFloat()
+        val aboveY = box.top - tbH - dp(12)
+        // 下方需避开高度约 24dp 的蓝色水滴手柄
+        val belowY = box.bottom + dp(30)
+
+        val targetY = when {
+            aboveY >= minTopAllowed -> aboveY
+            belowY + tbH <= parentH - bottomSafeInset - dp(12) -> belowY
+            else -> (parentH * 0.5f - tbH * 0.5f).coerceIn(minTopAllowed, parentH - tbH - dp(20))
+        }
+
+        val targetX = (box.centerX() - tbW * 0.5f)
+            .coerceIn(dp(10).toFloat(), maxOf(dp(10).toFloat(), parentW - tbW - dp(10)))
+
+        floatingToolbar.translationX = targetX
+        floatingToolbar.translationY = targetY
+    }
+
+    private fun showQuickSplitCard(sourceText: String) {
+        tokenWrapGroup.removeAllViews()
+        val tokens = TextMergerAndTokenizer.tokenizeSmart(sourceText)
+        if (tokens.isEmpty()) {
+            copyTextToClipboard(sourceText, closeAfter = true)
+            return
+        }
         for (token in tokens) {
             val chip = TextView(context).apply {
                 text = token
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(dp(10), dp(5), dp(10), dp(5))
-                updateChipVisual(this, token in selectedTokens)
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                background = pillDrawable(Color.rgb(46, 56, 76), dp(12), Color.argb(70, 138, 180, 248))
+                setPadding(dp(12), dp(6), dp(12), dp(6))
                 setOnClickListener {
-                    if (token in selectedTokens) {
-                        selectedTokens.remove(token)
-                    } else {
-                        selectedTokens.add(token)
-                    }
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    updateChipVisual(this, token in selectedTokens)
+                    copyTextToClipboard(token, closeAfter = true)
                 }
             }
-            chipWrapLayout.addView(chip)
+            tokenWrapGroup.addView(chip)
         }
+        tokenPopupCard.visibility = View.VISIBLE
     }
 
-    private fun updateChipVisual(chip: TextView, active: Boolean) {
-        if (active) {
-            chip.setTextColor(Color.WHITE)
-            chip.background = pillDrawable(Color.rgb(66, 133, 244), dp(10), Color.rgb(168, 202, 255))
-        } else {
-            chip.setTextColor(Color.rgb(218, 226, 238))
-            chip.background = pillDrawable(Color.rgb(48, 56, 74), dp(10), Color.argb(45, 255, 255, 255))
-        }
-    }
-
-    private fun refreshTabStyles() {
-        resultEditText.visibility = if (showChipMode) View.GONE else View.VISIBLE
-        chipScrollContainer.visibility = if (showChipMode) View.VISIBLE else View.GONE
-
-        tabEditBtn.setTextColor(if (!showChipMode) Color.WHITE else Color.rgb(160, 174, 192))
-        tabEditBtn.background = pillDrawable(
-            if (!showChipMode) Color.rgb(66, 133, 244) else Color.rgb(38, 45, 58),
-            dp(12)
-        )
-
-        tabChipsBtn.setTextColor(if (showChipMode) Color.WHITE else Color.rgb(160, 174, 192))
-        tabChipsBtn.background = pillDrawable(
-            if (showChipMode) Color.rgb(66, 133, 244) else Color.rgb(38, 45, 58),
-            dp(12)
-        )
-    }
-
-    private fun copyCurrentText(closeAfter: Boolean) {
-        // 如果用户在自由编辑框里手动用光标选中了子区间，优先复制光标选中的子区间；
-        // 如果在分词模式下点选了特定词片，则复制拼接的词片；否则复制全部选中文本。
-        val finalContent = when {
-            showChipMode && selectedTokens.isNotEmpty() -> {
-                val joiner = if (selectedTokens.all { it.any { c -> c in '\u4e00'..'\u9fa5' } }) "" else " "
-                selectedTokens.joinToString(joiner)
-            }
-            !showChipMode && resultEditText.hasSelection() -> {
-                val start = minOf(resultEditText.selectionStart, resultEditText.selectionEnd).coerceAtLeast(0)
-                val end = maxOf(resultEditText.selectionStart, resultEditText.selectionEnd).coerceAtLeast(0)
-                resultEditText.text?.subSequence(start, end)?.toString().orEmpty()
-            }
-            else -> resultEditText.text?.toString().orEmpty()
-        }.trim()
-
-        if (finalContent.isEmpty()) {
-            Toast.makeText(context, "还没有选中要复制的文字", Toast.LENGTH_SHORT).show()
-            return
-        }
+    private fun copyTextToClipboard(rawText: String, closeAfter: Boolean) {
+        val text = rawText.trim()
+        if (text.isEmpty()) return
 
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("即圈即复", finalContent))
+        clipboard.setPrimaryClip(ClipData.newPlainText("即圈即复", text))
         performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-        val preview = if (finalContent.length > 18) finalContent.take(18) + "…" else finalContent
+        val preview = if (text.length > 20) text.take(20) + "…" else text
         Toast.makeText(context, "已复制：$preview", Toast.LENGTH_SHORT).show()
 
         if (closeAfter) {
             onDismissRequest()
-        }
-    }
-
-    private fun createActionButton(
-        label: String,
-        bgColor: Int,
-        textColor: Int,
-        weight: Float,
-        marginStartDp: Int = 0,
-        bold: Boolean = false,
-        onClick: () -> Unit
-    ): TextView {
-        return TextView(context).apply {
-            text = label
-            setTextColor(textColor)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            if (bold) typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = pillDrawable(bgColor, dp(16))
-            setPadding(dp(12), dp(11), dp(12), dp(11))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight).apply {
-                if (marginStartDp > 0) marginStart = dp(marginStartDp)
-            }
-            setOnClickListener { onClick() }
         }
     }
 
@@ -608,9 +550,6 @@ class CircleOverlayLayout(
     }
 }
 
-/**
- * 轻量自动换行分词流式布局
- */
 class FlowChipGroup(
     context: Context,
     private val horizontalGap: Int,

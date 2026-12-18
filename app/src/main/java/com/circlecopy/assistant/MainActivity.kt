@@ -533,13 +533,16 @@ private fun launchCurrentActivitySandbox(activity: Activity) {
     val canvas = Canvas(bmp)
     root.draw(canvas)
 
-    CapturePayloadHolder.screenshot = bmp
-    CapturePayloadHolder.treeBlocks = emptyList()
-    CapturePayloadHolder.isSandboxDemo = true
+    val sessionId = CapturePayloadHolder.publish(
+        screenshot = bmp,
+        treeBlocks = emptyList(),
+        isSandboxDemo = true
+    )
 
     activity.startActivity(
         Intent(activity, OverlayCaptureActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            putExtra(OverlayCaptureActivity.EXTRA_SESSION_ID, sessionId)
         }
     )
     activity.overridePendingTransition(0, 0)

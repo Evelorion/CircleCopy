@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.RectF
 import android.os.SystemClock
+import android.util.Log
 import com.benjaminwan.ocrlibrary.OcrEngine
 import com.circlecopy.assistant.model.BlockSource
 import com.circlecopy.assistant.model.DetectedTextBlock
@@ -21,14 +22,9 @@ data class OcrBatchOutcome(
     val elapsedMs: Long
 )
 
-/**
- * 基于百度飞桨 PP-OCRv5_mobile + RapidOCR C++ Native (OpenCV + ONNX Runtime) 的纯离线高速引擎：
- * - 内置 18,383 字符大词表（覆盖简繁中文、英文、数字、货币符号、日韩文与常见符号）；
- * - 支持后台静默预热 ONNX 会话，消除首次长按小白条的模型加载延迟；
- * - 自动将 HDR (RGBA_F16) / HARDWARE 屏幕截图安全转换为 ARGB_8888 供 NDK 读取。
- */
 object OfflineOcrEngine {
 
+    private const val TAG = "OfflineOcrEngine"
     private val engineMutex = Mutex()
     private val warmScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -49,7 +45,8 @@ object OfflineOcrEngine {
             nativeEngine?.let { return@withLock it }
             try {
                 OcrEngine(appContext).also { nativeEngine = it }
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to init PP-OCRv5 engine", e)
                 null
             }
         }
@@ -81,9 +78,9 @@ object OfflineOcrEngine {
                 1f
             }
 
-            // 针对手机长屏截图调优：将检测长边控制在 1280px，兼顾密集小字精度与百毫秒级响应
+            // 保持手机竖屏横向分辨率 >= 920px（长边上限 2048px），彻底解决 20:9 长屏缩小后小字糊成一团漏检的问题
             val maxDim = max(argbBitmap.width, argbBitmap.height)
-            val maxSideLen = maxDim.coerceAtMost(1280)
+            val maxSideLen = maxDim.coerceAtMost(2048)
 
             val ocrResult = engineMutex.withLock {
                 val scratchBox = Bitmap.createBitmap(
@@ -105,14 +102,14 @@ object OfflineOcrEngine {
             for (tb in ocrResult.textBlocks) {
                 val text = tb.text.trim()
                 if (text.isEmpty() || tb.boxPoint.isEmpty()) continue
-                if (tb.boxScore < 0.42f) continue
+                if (tb.boxScore < 0.34f) continue
 
                 val avgCharScore = if (tb.charScores.isNotEmpty()) {
                     tb.charScores.average().toFloat()
                 } else {
                     1f
                 }
-                if (avgCharScore < 0.45f) continue
+                if (avgCharScore < 0.35f) continue
 
                 var minX = Int.MAX_VALUE
                 var minY = Int.MAX_VALUE
@@ -144,7 +141,8 @@ object OfflineOcrEngine {
 
             val elapsed = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
             OcrBatchOutcome(detected, elapsed)
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.e(TAG, "PP-OCRv5 recognizeBitmap failed", e)
             OcrBatchOutcome(emptyList(), 0L)
         } finally {
             if (createdTempInput && !argbBitmap.isRecycled) {
@@ -154,6 +152,7 @@ object OfflineOcrEngine {
     }
 
     private fun ensureArgb8888Bitmap(bitmap: Bitmap): Bitmap? {
+        if (bitmap.isRecycled) return null
         return try {
             if (bitmap.config != Bitmap.Config.ARGB_8888) {
                 bitmap.copy(Bitmap.Config.ARGB_8888, false)

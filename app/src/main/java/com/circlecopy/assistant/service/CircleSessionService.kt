@@ -26,9 +26,8 @@ class CircleSessionService : VoiceInteractionSessionService() {
 
 /**
  * 原生数字助理会话窗口：
- * - 0 延迟接收系统注入的 [AssistStructure] 屏幕控件树
- * - 接收系统注入的 [Bitmap] 当前屏幕无遮挡截图并触发本地离线中文 OCR
- * - 呈现全屏沉浸式画圈/涂抹/点选复制交互层
+ * 使用 onPrepareShow（系统保证在 onHandleAssist / onHandleScreenshot 之前最先触发）重置状态，
+ * 避免 onShow 晚于数据回调时误清空刚收到的控件树或屏幕截图。
  */
 class CircleVoiceSession(context: Context) : VoiceInteractionSession(context) {
 
@@ -50,12 +49,17 @@ class CircleVoiceSession(context: Context) : VoiceInteractionSession(context) {
         return view
     }
 
+    override fun onPrepareShow(args: Bundle?, showFlags: Int) {
+        super.onPrepareShow(args, showFlags)
+        accumulatedTreeBlocks.clear()
+        overlayLayout?.resetForNewSession()
+    }
+
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
         configureImmersiveSessionWindow()
-        accumulatedTreeBlocks.clear()
         overlayLayout?.apply {
-            bindCaptureData(screenshot = null, initialTreeBlocks = emptyList())
+            playIntroEffect()
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         }
     }
@@ -97,7 +101,7 @@ class CircleVoiceSession(context: Context) : VoiceInteractionSession(context) {
 
     override fun onHide() {
         accumulatedTreeBlocks.clear()
-        overlayLayout?.updateScreenshotAndRunOcr(null)
+        overlayLayout?.resetForNewSession()
         super.onHide()
     }
 

@@ -1,6 +1,7 @@
 package com.circlecopy.assistant
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
@@ -11,10 +12,14 @@ import com.circlecopy.assistant.model.CapturePayloadHolder
 import com.circlecopy.assistant.ui.CircleOverlayLayout
 
 /**
- * 承载沙盒即时体验 & 无障碍兼容模式的全屏透明圈选页，
- * 底层复用与原生 [com.circlecopy.assistant.service.CircleVoiceSession] 完全相同的 [CircleOverlayLayout]。
+ * 承载沙盒即时体验 & 小白条接管静默截屏模式的全屏透明选字覆盖页：
+ * - 同时处理 onCreate 与 singleInstance 复用时的 onNewIntent；
+ * - 使用递增 sessionId 校验销毁，彻底解决旧页面延迟 onDestroy 误清空新截屏导致识别不到文字的 Bug。
  */
 class OverlayCaptureActivity : Activity() {
+
+    private var overlayLayout: CircleOverlayLayout? = null
+    private var boundSessionId: Long = -1L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -25,19 +30,32 @@ class OverlayCaptureActivity : Activity() {
             context = this,
             onDismissRequest = { closeNow() }
         )
+        overlayLayout = overlay
         setContentView(overlay)
-
-        val screenshot = CapturePayloadHolder.screenshot
-        val treeBlocks = CapturePayloadHolder.treeBlocks
-        overlay.bindCaptureData(screenshot, treeBlocks)
+        bindLatestPayload(intent)
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        bindLatestPayload(intent)
+    }
+
+    private fun bindLatestPayload(intent: Intent?) {
+        boundSessionId = intent?.getLongExtra(EXTRA_SESSION_ID, CapturePayloadHolder.currentSessionId)
+            ?: CapturePayloadHolder.currentSessionId
+        val screenshot = CapturePayloadHolder.screenshot
+        val treeBlocks = CapturePayloadHolder.treeBlocks
+        overlayLayout?.bindCaptureData(screenshot, treeBlocks)
+    }
+
+    @Suppress("DEPRECATION")
     override fun onBackPressed() {
         closeNow()
     }
 
     override fun onDestroy() {
-        CapturePayloadHolder.clear()
+        CapturePayloadHolder.clearIfMatches(boundSessionId)
         super.onDestroy()
     }
 
@@ -63,5 +81,9 @@ class OverlayCaptureActivity : Activity() {
                 }
             }
         }
+    }
+
+    companion object {
+        const val EXTRA_SESSION_ID = "extra_capture_session_id"
     }
 }

@@ -5,8 +5,8 @@ import android.content.res.AssetManager
 import android.graphics.Bitmap
 
 /**
- * RapidOCR C++ Native JNI 桥接类（包名与方法签名严格匹配 libRapidOcr.so 符号表），
- * 底层加载百度飞桨最新 PP-OCRv5_mobile 端侧检测与识别模型。
+ * RapidOCR C++ Native JNI 桥接类，加载百度飞桨最新 PP-OCRv5_mobile 端侧检测与识别模型。
+ * 针对手机 20:9 高分屏小字（聊天记录、评论区、状态栏、标签）调低漏检门限并适度外扩文本框。
  */
 class OcrEngine(context: Context) {
 
@@ -26,9 +26,9 @@ class OcrEngine(context: Context) {
     }
 
     var padding: Int = 32
-    var boxScoreThresh: Float = 0.48f
-    var boxThresh: Float = 0.3f
-    var unClipRatio: Float = 1.6f
+    var boxScoreThresh: Float = 0.36f
+    var boxThresh: Float = 0.25f
+    var unClipRatio: Float = 1.75f
     var doAngle: Boolean = false
     var mostAngle: Boolean = false
 

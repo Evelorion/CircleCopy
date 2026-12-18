@@ -2,6 +2,9 @@ package com.circlecopy.assistant.model
 
 import android.graphics.Bitmap
 import android.graphics.RectF
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -23,38 +26,296 @@ data class DetectedTextBlock(
     val source: BlockSource
 ) {
     val area: Float
-        get() = max(0f, bounds.width()) * max(0f, bounds.height())
+        get() = max(0f, bounds.right - bounds.left) * max(0f, bounds.bottom - bounds.top)
+}
+
+private fun makeRectF(l: Float, t: Float, r: Float, b: Float): RectF =
+    RectF(l, t, r, b).also {
+        it.left = l
+        it.top = t
+        it.right = r
+        it.bottom = b
+    }
+
+/**
+ * 屏幕原位单个字符单元（用于实现像原版 Circle to Search 一样的点词高亮 + 左右水滴手柄逐字拖选）
+ */
+data class ScreenCharCell(
+    val globalIndex: Int,
+    val lineId: Int,
+    val char: Char,
+    val bounds: RectF,
+    val wordStartIndex: Int,
+    val wordEndIndex: Int,
+    val lineStartIndex: Int,
+    val lineEndIndex: Int
+)
+
+/**
+ * 整屏字符流文档：将融合后的所有文本行拆解为原位字符网格与语义词组区间
+ */
+class ScreenTextDocument(
+    val lines: List<DetectedTextBlock>,
+    val chars: List<ScreenCharCell>
+) {
+    val isEmpty: Boolean get() = chars.isEmpty()
+
+    /**
+     * 点击屏幕 (x, y) 时定位命中的字符（带适度点击热区容差，优先命中最近字符）
+     */
+    fun findCharAtTap(x: Float, y: Float, slopPx: Float): ScreenCharCell? {
+        if (chars.isEmpty()) return null
+        var best: ScreenCharCell? = null
+        var bestDist = Float.MAX_VALUE
+        for (cell in chars) {
+            val r = cell.bounds
+            if (x >= r.left - slopPx && x <= r.right + slopPx &&
+                y >= r.top - slopPx && y <= r.bottom + slopPx
+            ) {
+                val dx = when {
+                    x < r.left -> r.left - x
+                    x > r.right -> x - r.right
+                    else -> 0f
+                }
+                val dy = when {
+                    y < r.top -> r.top - y
+                    y > r.bottom -> y - r.bottom
+                    else -> 0f
+                }
+                // 优先同行垂直对齐
+                val score = dx + dy * 2.2f
+                if (score < bestDist) {
+                    bestDist = score
+                    best = cell
+                }
+            }
+        }
+        return best
+    }
+
+    /**
+     * 拖动水滴游标手柄时：全屏寻找距离手指最近的字符索引，支持跨行顺滑拖选
+     */
+    fun findNearestCharForHandle(x: Float, y: Float): Int {
+        if (chars.isEmpty()) return -1
+        var bestIdx = 0
+        var bestScore = Float.MAX_VALUE
+        for (cell in chars) {
+            val cx = (cell.bounds.left + cell.bounds.right) * 0.5f
+            val cy = (cell.bounds.top + cell.bounds.bottom) * 0.5f
+            val lineH = max(16f, cell.bounds.bottom - cell.bounds.top)
+            // 如果垂直方向在同一行高度范围内，水平距离权重主导；跨行时垂直距离放大防止乱跳行
+            val dy = abs(y - cy)
+            val dx = abs(x - cx)
+            val score = if (dy <= lineH * 0.65f) {
+                dx + dy * 0.5f
+            } else {
+                dx + dy * 3.2f + lineH
+            }
+            if (score < bestScore) {
+                bestScore = score
+                bestIdx = cell.globalIndex
+            }
+        }
+        return bestIdx
+    }
+
+    /**
+     * 获取选区 [startIdx .. endIdx] 对应的真实文本（跨行自动插入换行符）
+     */
+    fun getSelectedText(startIdx: Int, endIdx: Int): String {
+        if (chars.isEmpty()) return ""
+        val s = min(startIdx, endIdx).coerceIn(0, chars.lastIndex)
+        val e = max(startIdx, endIdx).coerceIn(0, chars.lastIndex)
+        val sb = StringBuilder(e - s + 4)
+        var prevLine = chars[s].lineId
+        for (i in s..e) {
+            val c = chars[i]
+            if (c.lineId != prevLine) {
+                sb.append('\n')
+                prevLine = c.lineId
+            }
+            sb.append(c.char)
+        }
+        return sb.toString().trim()
+    }
+
+    /**
+     * 将选区 [startIdx .. endIdx] 按行合并成连贯圆润的矩形条列表，用于绘制高亮选区
+     */
+    fun getMergedSelectionLineRects(startIdx: Int, endIdx: Int): List<RectF> {
+        if (chars.isEmpty()) return emptyList()
+        val s = min(startIdx, endIdx).coerceIn(0, chars.lastIndex)
+        val e = max(startIdx, endIdx).coerceIn(0, chars.lastIndex)
+        val rects = mutableListOf<RectF>()
+        var currentLine = -1
+        var curRect: RectF? = null
+
+        for (i in s..e) {
+            val c = chars[i]
+            if (c.lineId != currentLine || curRect == null) {
+                curRect?.let { rects.add(it) }
+                currentLine = c.lineId
+                curRect = makeRectF(c.bounds.left, c.bounds.top, c.bounds.right, c.bounds.bottom)
+            } else {
+                curRect.left = min(curRect.left, c.bounds.left)
+                curRect.top = min(curRect.top, c.bounds.top)
+                curRect.right = max(curRect.right, c.bounds.right)
+                curRect.bottom = max(curRect.bottom, c.bounds.bottom)
+            }
+        }
+        curRect?.let { rects.add(it) }
+        return rects
+    }
+
+    companion object {
+        val EMPTY = ScreenTextDocument(emptyList(), emptyList())
+
+        // 匹配单号、金额、验证码、网址、邮箱、连续英文数字词、或 2~3 字中文词组
+        private val WORD_SPAN_REGEX = Regex(
+            """https?://[^\s\u4e00-\u9fa5]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[¥￥$€£]\s*\d+(?:[.,]\d+)*|\d+(?:[-./:]\d+)+|[A-Za-z0-9_]{2,}|[\u4e00-\u9fa5]{1,4}|\S"""
+        )
+
+        fun build(mergedBlocks: List<DetectedTextBlock>): ScreenTextDocument {
+            if (mergedBlocks.isEmpty()) return EMPTY
+
+            // 1. 先把包含多行换行符的原生控件块按行高均匀拆成独立单行，防止出现一整个巨型段落框
+            val singleLines = mutableListOf<DetectedTextBlock>()
+            for (b in mergedBlocks) {
+                val rawLines = b.text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                if (rawLines.isEmpty()) continue
+                if (rawLines.size == 1) {
+                    singleLines.add(b.copy(text = rawLines[0]))
+                } else {
+                    val lineH = (b.bounds.bottom - b.bounds.top) / rawLines.size.toFloat()
+                    for ((idx, lineStr) in rawLines.withIndex()) {
+                        val top = b.bounds.top + idx * lineH
+                        val bottom = top + lineH
+                        singleLines.add(
+                            DetectedTextBlock(
+                                id = "${b.id}_L$idx",
+                                text = lineStr,
+                                bounds = makeRectF(b.bounds.left, top, b.bounds.right, bottom),
+                                source = b.source
+                            )
+                        )
+                    }
+                }
+            }
+
+            val orderedLines = TextMergerAndTokenizer.sortReadingOrder(singleLines)
+            val allChars = ArrayList<ScreenCharCell>(256)
+
+            for ((lineId, lineBlock) in orderedLines.withIndex()) {
+                val text = lineBlock.text
+                if (text.isEmpty()) continue
+
+                val lineStartGlobal = allChars.size
+                val lineEndGlobal = lineStartGlobal + text.length - 1
+
+                // 计算该行内每个字符所属的词区间 [localWordStart .. localWordEnd]
+                val localWordStart = IntArray(text.length) { it }
+                val localWordEnd = IntArray(text.length) { it }
+                for (m in WORD_SPAN_REGEX.findAll(text)) {
+                    val ws = m.range.first
+                    val we = m.range.last
+                    for (k in ws..we) {
+                        localWordStart[k] = ws
+                        localWordEnd[k] = we
+                    }
+                }
+
+                // 按视觉字符宽度比例切分该行的水平像素区间
+                val weights = FloatArray(text.length) { i -> charVisualWeight(text[i]) }
+                val totalWeight = max(0.1f, weights.sum())
+                val totalWidth = max(4f, lineBlock.bounds.right - lineBlock.bounds.left)
+
+                var cursorX = lineBlock.bounds.left
+                for (i in text.indices) {
+                    val w = totalWidth * (weights[i] / totalWeight)
+                    val charRect = makeRectF(
+                        cursorX,
+                        lineBlock.bounds.top,
+                        cursorX + w,
+                        lineBlock.bounds.bottom
+                    )
+                    cursorX += w
+                    allChars.add(
+                        ScreenCharCell(
+                            globalIndex = lineStartGlobal + i,
+                            lineId = lineId,
+                            char = text[i],
+                            bounds = charRect,
+                            wordStartIndex = lineStartGlobal + localWordStart[i],
+                            wordEndIndex = lineStartGlobal + localWordEnd[i],
+                            lineStartIndex = lineStartGlobal,
+                            lineEndIndex = lineEndGlobal
+                        )
+                    )
+                }
+            }
+
+            return ScreenTextDocument(orderedLines, allChars)
+        }
+
+        private fun charVisualWeight(c: Char): Float = when {
+            c == ' ' || c == '\t' -> 0.36f
+            c in 'i'..'l' || c == '1' || c in ".,:;!'|()[]{}" -> 0.42f
+            c in 'a'..'z' || c in '0'..'9' -> 0.56f
+            c in 'A'..'Z' -> 0.66f
+            c.code > 0x2E80 -> 1.0f // 中日韩汉字与全角标点
+            else -> 0.62f
+        }
+    }
 }
 
 /**
- * 用于跨组件（如沙盒测试或无障碍兼容兜底 -> 透明覆盖页）瞬时传递刚捕获的屏幕快照与控件块
+ * 带递增会话 ID 的跨组件快照载体：
+ * 彻底杜绝上一个 Activity 异步延迟执行 onDestroy() 时误清空新一次长按小白条刚截到的屏幕图片！
  */
 object CapturePayloadHolder {
+    private val seq = AtomicLong(0L)
+
+    @Volatile
+    var currentSessionId: Long = 0L
+        private set
+
     @Volatile
     var screenshot: Bitmap? = null
+        private set
 
     @Volatile
     var treeBlocks: List<DetectedTextBlock> = emptyList()
+        private set
 
     @Volatile
     var isSandboxDemo: Boolean = false
+        private set
 
-    fun clear() {
-        screenshot = null
-        treeBlocks = emptyList()
-        isSandboxDemo = false
+    fun publish(
+        screenshot: Bitmap?,
+        treeBlocks: List<DetectedTextBlock>,
+        isSandboxDemo: Boolean
+    ): Long {
+        val id = seq.incrementAndGet()
+        this.screenshot = screenshot
+        this.treeBlocks = treeBlocks
+        this.isSandboxDemo = isSandboxDemo
+        this.currentSessionId = id
+        return id
+    }
+
+    fun clearIfMatches(sessionId: Long) {
+        if (sessionId == currentSessionId) {
+            screenshot = null
+            treeBlocks = emptyList()
+            isSandboxDemo = false
+        }
     }
 }
 
 object TextMergerAndTokenizer {
 
-    /**
-     * 将原生控件树文字块与离线 OCR 文字块智能融合去重：
-     * 1. 原生控件块 100% 字符准确，0 延迟；
-     * 2. 若原生控件是一个超大段落块（包含多行），而内部有若干精细的单行 OCR 块，保留单行切分以便用户按行圈选；
-     * 3. 若单行 OCR 块与某个单行原生控件块高度重叠，优先保留字符零误差的原生控件块；
-     * 4. 图片、海报、视频字幕、Canvas/游戏内原生树拿不到的文字，由 OCR 块完整补齐。
-     */
     fun filterAndMerge(
         treeBlocks: List<DetectedTextBlock>,
         ocrBlocks: List<DetectedTextBlock>,
@@ -68,6 +329,13 @@ object TextMergerAndTokenizer {
         return sortReadingOrder(raw)
     }
 
+    /**
+     * 双引擎融合升级：
+     * - PP-OCR 按真实视觉单行框出精确位置，非常适合原位点词与水滴游标定位；
+     * - 原生控件树 100% 无错别字，0ms 瞬时响应；
+     * - 当 OCR 单行与原生单行重合时保留字符最准确的原生行；当原生块是多行大容器而内部有精细 OCR 单行时，优先采用精细单行坐标；
+     * - 图片、WebView、自绘 Canvas、小红书/微信/游戏内无障碍拿不到的文字，全部由 OCR 完整补齐！
+     */
     private fun smartMerge(
         treeBlocks: List<DetectedTextBlock>,
         ocrBlocks: List<DetectedTextBlock>
@@ -78,39 +346,36 @@ object TextMergerAndTokenizer {
         val result = mutableListOf<DetectedTextBlock>()
         val replacedLargeTreeIds = mutableSetOf<String>()
 
-        // 检查是否有大段多行原生块可以被多行 OCR 细化，或者单行重叠去重
         val keptOcr = mutableListOf<DetectedTextBlock>()
         for (ocr in ocrBlocks) {
-            var duplicatedWithSingleTree = false
+            var duplicatedWithTightTree = false
             for (tree in treeBlocks) {
                 val iou = computeIoU(ocr.bounds, tree.bounds)
                 val overlapRatioOfOcr = intersectionArea(ocr.bounds, tree.bounds) / max(1f, ocr.area)
+                val isTreeMultiLine = tree.text.contains('\n') ||
+                    (tree.bounds.height() > ocr.bounds.height() * 1.9f)
 
-                val isTreeMultiLineHuge = tree.text.contains('\n') ||
-                    (tree.bounds.height() > ocr.bounds.height() * 2.1f && tree.text.length > ocr.text.length + 6)
-
-                if (iou > 0.38f || (!isTreeMultiLineHuge && overlapRatioOfOcr > 0.65f)) {
-                    // 单行高度重合：优先信任原生控件文字（无 OCR 错字）
-                    duplicatedWithSingleTree = true
-                    break
-                } else if (isTreeMultiLineHuge && overlapRatioOfOcr > 0.75f) {
-                    // 大段原生 TextView 内部的子行：记录下来统计是否有足够多 OCR 子行能替代大块
+                if (!isTreeMultiLine && (iou > 0.42f || overlapRatioOfOcr > 0.72f)) {
+                    // 仅当原生块文字长度不少于 OCR 文字（避免部分控件只暴露简短标签而漏了真实内容）时才去重
+                    if (tree.text.length >= (ocr.text.length * 0.7f).toInt()) {
+                        duplicatedWithTightTree = true
+                        break
+                    }
+                } else if (isTreeMultiLine && overlapRatioOfOcr > 0.7f) {
                     replacedLargeTreeIds.add(tree.id)
                 }
             }
-            if (!duplicatedWithSingleTree) {
+            if (!duplicatedWithTightTree) {
                 keptOcr.add(ocr)
             }
         }
 
         for (tree in treeBlocks) {
-            // 如果大段控件块内部已经被至少 2 行清晰的 OCR 行覆盖，则优先展示按行切分的块，方便用户单行圈选；
-            // 否则保留原生控件块
             if (tree.id in replacedLargeTreeIds) {
                 val coveredLines = keptOcr.count {
-                    intersectionArea(it.bounds, tree.bounds) / max(1f, it.area) > 0.7f
+                    intersectionArea(it.bounds, tree.bounds) / max(1f, it.area) > 0.65f
                 }
-                if (coveredLines >= 2) continue
+                if (coveredLines >= 1) continue
             }
             result.add(tree)
         }
@@ -118,14 +383,11 @@ object TextMergerAndTokenizer {
         return result
     }
 
-    /**
-     * 按从上到下、同行从左到右的自然阅读顺序排序
-     */
     fun sortReadingOrder(blocks: List<DetectedTextBlock>): List<DetectedTextBlock> {
         return blocks.sortedWith { a, b ->
-            val lineThreshold = min(a.bounds.height(), b.bounds.height()) * 0.55f
+            val lineThreshold = min(a.bounds.height(), b.bounds.height()) * 0.5f
             val dy = a.bounds.centerY() - b.bounds.centerY()
-            if (kotlin.math.abs(dy) <= max(14f, lineThreshold)) {
+            if (abs(dy) <= max(12f, lineThreshold)) {
                 a.bounds.left.compareTo(b.bounds.left)
             } else {
                 a.bounds.top.compareTo(b.bounds.top)
@@ -133,9 +395,6 @@ object TextMergerAndTokenizer {
         }
     }
 
-    /**
-     * 智能大爆炸分词：将选中的句子拆分为方便一键点选的单号、验证码、网址、金额、英文词组与中文短词
-     */
     private val TOKEN_REGEX = Regex(
         """https?://[^\s\u4e00-\u9fa5]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[¥￥$€£]?\d+(?:[.,]\d+)+|\d{4,}|[A-Za-z0-9_-]{2,}|[\u4e00-\u9fa5]{1,3}|\d+"""
     )
@@ -146,12 +405,7 @@ object TextMergerAndTokenizer {
         for (match in TOKEN_REGEX.findAll(text)) {
             val value = match.value.trim()
             if (value.isNotEmpty()) {
-                // 对连续中文如果长度较长，按 2 字词切分方便精细点选
-                if (value.length == 3 && value.all { it in '\u4e00'..'\u9fa5' }) {
-                    tokens.add(value)
-                } else {
-                    tokens.add(value)
-                }
+                tokens.add(value)
             }
         }
         return tokens.distinct().take(80)
