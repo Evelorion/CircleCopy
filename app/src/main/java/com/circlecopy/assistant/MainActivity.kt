@@ -1,6 +1,7 @@
 package com.circlecopy.assistant
 
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -14,7 +15,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,11 +34,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -110,7 +109,7 @@ private fun MainSetupScreen(activity: Activity) {
     var isVoiceServiceReady by remember { mutableStateOf(CircleVoiceInteractionService.isServiceReady) }
     var isA11yEnabled by remember { mutableStateOf(checkIsAccessibilityEnabled(context)) }
     var isHotspotOn by remember { mutableStateOf(NavBarAccessibilityService.isHotspotPrefEnabled(context)) }
-    var expandRomTips by remember { mutableStateOf(false) }
+    var showVisualBar by remember { mutableStateOf(NavBarAccessibilityService.isVisualHintEnabled(context)) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -119,13 +118,14 @@ private fun MainSetupScreen(activity: Activity) {
                 isVoiceServiceReady = CircleVoiceInteractionService.isServiceReady
                 isA11yEnabled = checkIsAccessibilityEnabled(context)
                 isHotspotOn = NavBarAccessibilityService.isHotspotPrefEnabled(context)
+                showVisualBar = NavBarAccessibilityService.isVisualHintEnabled(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val isReady = isDefaultAssistant || isVoiceServiceReady
+    val isAssistantReady = isDefaultAssistant || isVoiceServiceReady
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background
@@ -136,15 +136,63 @@ private fun MainSetupScreen(activity: Activity) {
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(15.dp)
         ) {
-            // 顶部品牌标题与实时状态胶囊
             HeroStatusBanner(
-                isNativeReady = isReady,
-                isFallbackActive = isA11yEnabled && isHotspotOn
+                isNativeReady = isAssistantReady,
+                isBarTakeoverReady = isA11yEnabled && isHotspotOn
             )
 
-            // 核心配置卡片：方案 A 原生数字助理
+            // 关键醒目排障卡：为什么长按小白条还会弹出谷歌自带的即圈即搜？
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF231D16)),
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color(0x66F59E0B), RoundedCornerShape(22.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = Color(0xFFFBBF24),
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "长按小白条还是弹出谷歌自带圈搜？",
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFDE68A)
+                        )
+                    }
+                    Text(
+                        text = "在 Android 14/15/16（Pixel / 三星 / 国际版系统）中，谷歌把「长按小白条」单独做成了一个写死包名的开关，不归默认数字助理管：\n" +
+                            "• 【底角斜上滑】：由「默认数字助理（方案 A）」响应——你现在从屏幕左下角或右下角往中间斜上滑，弹出的就是本应用！\n" +
+                            "• 【长按正中间小白条】：请先点下方按钮去系统手势设置里关掉谷歌的「即圈即搜 / 按住手柄进行搜索」，再开启下方的「小白条长按直接接管」即可彻底替换谷歌！",
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.5.sp,
+                        color = Color(0xFFFef3c7)
+                    )
+                    FilledTonalButton(
+                        onClick = { openSystemGestureNavSettings(context) },
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = Color(0xFF3F2E18),
+                            contentColor = Color(0xFFFCD34D)
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("① 前往系统手势导航设置 → 关闭谷歌自带「即圈即搜」", fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                    }
+                }
+            }
+
+            // 卡片 1：直接接管底部小白条长按（解决谷歌/国产系统锁死小白条）
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(22.dp),
@@ -152,7 +200,7 @@ private fun MainSetupScreen(activity: Activity) {
             ) {
                 Column(
                     modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    verticalArrangement = Arrangement.spacedBy(11.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
@@ -160,54 +208,128 @@ private fun MainSetupScreen(activity: Activity) {
                                 .size(38.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (isReady) Color(0xFF1B4D3E) else Color(0xFF1E3A6E)
+                                    if (isA11yEnabled && isHotspotOn) Color(0xFF1B4D3E) else Color(0xFF1E3A6E)
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (isReady) Icons.Rounded.CheckCircle else Icons.Rounded.Settings,
+                                imageVector = if (isA11yEnabled && isHotspotOn) Icons.Rounded.CheckCircle else Icons.Rounded.TouchApp,
                                 contentDescription = null,
-                                tint = if (isReady) Color(0xFF6DD58C) else Color(0xFF8AB4F8)
+                                tint = if (isA11yEnabled && isHotspotOn) Color(0xFF6DD58C) else Color(0xFF8AB4F8)
                             )
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "方案 A · 原生系统默认数字助理",
-                                fontSize = 16.5.sp,
+                                text = "底部小白条长按直接接管（推荐开启）",
+                                fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White
                             )
                             Text(
-                                text = if (isReady) "已设为默认数字助理，零后台悬浮窗" else "未设为默认数字助理（点击下方一键跳转）",
-                                fontSize = 12.5.sp,
-                                color = if (isReady) Color(0xFF6DD58C) else Color(0xFF9AA7B8)
+                                text = if (isA11yEnabled && isHotspotOn) {
+                                    "已激活！现在长按屏幕底部小白条 0.3 秒即可唤起"
+                                } else {
+                                    "开启无障碍后自动接管底部小白条长按（不影响上滑回桌面）"
+                                },
+                                fontSize = 12.2.sp,
+                                color = if (isA11yEnabled && isHotspotOn) Color(0xFF6DD58C) else Color(0xFF9AA7B8)
                             )
                         }
                     }
 
-                    Surface(
-                        color = Color(0xFF111621),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(13.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                    if (!isA11yEnabled) {
+                        Button(
+                            onClick = {
+                                NavBarAccessibilityService.setHotspotPrefEnabled(context, true)
+                                isHotspotOn = true
+                                openAccessibilitySettings(context)
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
+                            Text("② 开启「即圈即复」无障碍以接管小白条长按", fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        HorizontalDivider(color = Color(0xFF263042))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("启用底部小白条长按热区", fontSize = 14.sp, color = Color.White)
+                                Text("上滑回桌面自动放行，按住 0.32 秒定格屏幕", fontSize = 11.8.sp, color = Color(0xFF94A3B8))
+                            }
+                            Switch(
+                                checked = isHotspotOn,
+                                onCheckedChange = {
+                                    NavBarAccessibilityService.setHotspotPrefEnabled(context, it)
+                                    isHotspotOn = it
+                                }
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("显示蓝色半透明热区定位条", fontSize = 14.sp, color = Color.White)
+                                Text("开启后可在屏幕最底部看到蓝色触发位置，确认后可关掉隐形", fontSize = 11.8.sp, color = Color(0xFF94A3B8))
+                            }
+                            Switch(
+                                checked = showVisualBar,
+                                onCheckedChange = {
+                                    NavBarAccessibilityService.setVisualHintEnabled(context, it)
+                                    showVisualBar = it
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 卡片 2：方案 A 原生数字助理（底角斜向上滑 / 部分系统长按电源键触发）
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isAssistantReady) Color(0xFF1B4D3E) else Color(0xFF1E3A6E)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isAssistantReady) Icons.Rounded.CheckCircle else Icons.Rounded.Settings,
+                                contentDescription = null,
+                                tint = if (isAssistantReady) Color(0xFF6DD58C) else Color(0xFF8AB4F8)
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "必看 3 步开启指南：",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFF8AB4F8)
+                                text = "方案 A · 原生默认数字助理",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
                             )
                             Text(
-                                text = "1. 点击下方按钮，将「默认数字助理应用」选为【即圈即复】；\n" +
-                                    "2. 在同一设置页打开【使用屏幕上的文本】和【使用屏幕截图】两个开关；\n" +
-                                    "3. 在任意 App 界面长按底部小白条（或底角斜向上滑）即可定格圈选文字！",
-                                fontSize = 12.5.sp,
-                                lineHeight = 19.sp,
-                                color = Color(0xFFCBD5E1)
+                                text = if (isAssistantReady) {
+                                    "已就绪（从屏幕左下/右下角斜向内上滑即可原生唤起）"
+                                } else {
+                                    "设为默认数字助理并开启【使用屏幕文本】与【使用屏幕截图】"
+                                },
+                                fontSize = 12.2.sp,
+                                color = if (isAssistantReady) Color(0xFF6DD58C) else Color(0xFF9AA7B8)
                             )
                         }
                     }
@@ -216,17 +338,15 @@ private fun MainSetupScreen(activity: Activity) {
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Button(
+                        OutlinedButton(
                             onClick = { openAssistantSettings(context) },
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.weight(1.2f)
                         ) {
-                            Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (isReady) "检查助理设置" else "去设为默认助理", fontWeight = FontWeight.Bold)
+                            Text(if (isAssistantReady) "查看默认助理设置" else "去设为默认数字助理")
                         }
 
-                        if (isReady) {
+                        if (isAssistantReady) {
                             FilledTonalButton(
                                 onClick = {
                                     if (!CircleVoiceInteractionService.triggerAssistSession()) {
@@ -240,130 +360,13 @@ private fun MainSetupScreen(activity: Activity) {
                             }
                         }
                     }
-
-                    // 各品牌手机触发手势提示折叠栏
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { expandRomTips = !expandRomTips }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "各品牌手机如何开启「长按小白条唤起助理」？",
-                            fontSize = 12.5.sp,
-                            color = Color(0xFF8AB4F8),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Icon(
-                            imageVector = if (expandRomTips) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = null,
-                            tint = Color(0xFF8AB4F8)
-                        )
-                    }
-
-                    if (expandRomTips) {
-                        Text(
-                            text = "• Pixel / 原生安卓 / 三星 / 摩托罗拉：系统设置 → 导航模式 → 手势导航设置 → 开启「长按导航条唤起助理」或从底角斜向内滑。\n" +
-                                "• 一加 / OPPO (ColorOS)：设置 → 系统与更新 → 系统导航方式 → 开启「手势指示条」长按助理或电源键0.5秒唤醒默认助手。\n" +
-                                "• 小米 (澎湃OS) / vivo (OriginOS)：若系统将长按小白条写死给自带小爱/小V，可直接开启下方【国产 ROM 小白条兼容增强】一键接管！",
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
-                            color = Color(0xFF94A3B8)
-                        )
-                    }
                 }
             }
 
-            // 现场体验沙盒（同时测试原生文字 + 纯图片离线中文 OCR）
+            // 现场体验沙盒
             SandboxExperienceCard(
-                onLaunchSandbox = {
-                    launchCurrentActivitySandbox(activity)
-                }
+                onLaunchSandbox = { launchCurrentActivitySandbox(activity) }
             )
-
-            // 可选卡片：国产定制 ROM 小白条长按兼容增强
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(22.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.Tune,
-                            contentDescription = null,
-                            tint = Color(0xFFFBBF24),
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "可选 · 国产 ROM 小白条长按兼容兜底",
-                            fontSize = 15.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
-                    }
-
-                    Text(
-                        text = "如果您的手机系统可以正常通过「方案 A」长按小白条唤起，无需开启此项。仅当手机厂商锁死了默认数字助理入口时，开启此开关可直接监听底部小白条长按并静默截屏取词（Android 11+）。",
-                        fontSize = 12.2.sp,
-                        lineHeight = 18.sp,
-                        color = Color(0xFF94A3B8)
-                    )
-
-                    HorizontalDivider(color = Color(0xFF263042))
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "启用底部小白条长按热区",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = Color.White
-                            )
-                            Text(
-                                text = if (!isA11yEnabled) "需先授权无障碍服务"
-                                else if (isHotspotOn) "正在监听底部小白条长按"
-                                else "无障碍已就绪，热区已关闭",
-                                fontSize = 12.sp,
-                                color = if (isA11yEnabled && isHotspotOn) Color(0xFF6DD58C) else Color(0xFF94A3B8)
-                            )
-                        }
-
-                        Switch(
-                            checked = isA11yEnabled && isHotspotOn,
-                            onCheckedChange = { wantEnable ->
-                                if (wantEnable && !isA11yEnabled) {
-                                    NavBarAccessibilityService.setHotspotPrefEnabled(context, true)
-                                    isHotspotOn = true
-                                    openAccessibilitySettings(context)
-                                } else {
-                                    NavBarAccessibilityService.setHotspotPrefEnabled(context, wantEnable)
-                                    isHotspotOn = wantEnable
-                                }
-                            }
-                        )
-                    }
-
-                    if (!isA11yEnabled) {
-                        OutlinedButton(
-                            onClick = { openAccessibilitySettings(context) },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("前往开启「即圈即复」无障碍服务")
-                        }
-                    }
-                }
-            }
 
             Spacer(Modifier.height(12.dp))
         }
@@ -373,9 +376,9 @@ private fun MainSetupScreen(activity: Activity) {
 @Composable
 private fun HeroStatusBanner(
     isNativeReady: Boolean,
-    isFallbackActive: Boolean
+    isBarTakeoverReady: Boolean
 ) {
-    val active = isNativeReady || isFallbackActive
+    val active = isNativeReady || isBarTakeoverReady
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -389,11 +392,7 @@ private fun HeroStatusBanner(
                     }
                 )
             )
-            .border(
-                width = 1.dp,
-                color = Color.White.copy(alpha = 0.14f),
-                shape = RoundedCornerShape(24.dp)
-            )
+            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(24.dp))
             .padding(20.dp)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -414,11 +413,16 @@ private fun HeroStatusBanner(
             }
             Text(
                 text = when {
-                    isNativeReady -> "✅ 方案 A 原生数字助理已就绪！在任意应用长按底部小白条即可画圈/涂抹复制文字。"
-                    isFallbackActive -> "✅ 小白条长按兼容增强已就绪！长按屏幕底部中央即可定格屏幕圈选文字。"
-                    else -> "长按手机底部小白条定格当前屏幕，搭载「0延迟控件树 + 百度飞桨 PP-OCRv5 (RapidOCR C++)」双引擎画圈与分词复制。"
+                    isBarTakeoverReady && isNativeReady ->
+                        "✅ 小白条长按接管 + 原生数字助理双通道均已激活！请先关闭系统自带谷歌圈搜，即可长按小白条或底角斜上滑随时取词。"
+                    isBarTakeoverReady ->
+                        "✅ 底部小白条长按已接管！关闭系统手势设置里的谷歌自带圈搜后，长按小白条即可直接画圈复制。"
+                    isNativeReady ->
+                        "✅ 原生数字助理已就绪！可从屏幕底角斜向内上滑唤起；若需长按正中间小白条唤起，请一并开启下方小白条接管。"
+                    else ->
+                        "搭载「0延迟控件树 + 百度飞桨 PP-OCRv5 (RapidOCR C++)」纯离线双引擎画圈与分词复制。"
                 },
-                fontSize = 13.2.sp,
+                fontSize = 13.sp,
                 lineHeight = 19.sp,
                 color = Color(0xFFE2E8F0)
             )
@@ -455,7 +459,6 @@ private fun SandboxExperienceCard(
                 )
             }
 
-            // 模拟不可复制的订单文本
             Surface(
                 color = Color(0xFF111621),
                 shape = RoundedCornerShape(14.dp),
@@ -478,7 +481,6 @@ private fun SandboxExperienceCard(
                 }
             }
 
-            // 纯 Canvas 自绘海报图像（无任何 TextView 节点，专门检验离线中文 OCR 能力！）
             ComposeCanvas(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -567,6 +569,37 @@ private fun checkIsAccessibilityEnabled(context: Context): Boolean {
         enabledServices.contains(context.packageName)
     } catch (_: Throwable) {
         false
+    }
+}
+
+private fun openSystemGestureNavSettings(context: Context) {
+    val candidates = listOf(
+        // Pixel / 原生 Android 14~16 系统导航模式页
+        Intent("android.settings.NAVIGATION_MODE_SETTINGS"),
+        Intent().setComponent(
+            ComponentName(
+                "com.android.settings",
+                "com.android.settings.Settings\$GestureNavigationSettingsActivity"
+            )
+        ),
+        // 三星 OneUI 导航条设置页
+        Intent("com.samsung.settings.NAVIGATION_BAR_SETTINGS"),
+        // 通用显示/系统设置兜底
+        Intent(Settings.ACTION_DISPLAY_SETTINGS),
+        Intent(Settings.ACTION_SETTINGS)
+    )
+    for (intent in candidates) {
+        try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            Toast.makeText(
+                context,
+                "请在此处找到并关闭「即圈即搜 / 按住导航条搜索」",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        } catch (_: Throwable) {
+        }
     }
 }
 

@@ -26,9 +26,12 @@ import com.circlecopy.assistant.model.DetectedTextBlock
 import kotlin.math.hypot
 
 /**
- * 可选的国产 ROM 兼容增强服务：
- * 1. 当系统只派发 ACTION_ASSIST 而不拉起 VoiceInteractionSession 时，提供静默截屏与控件树兜底；
- * 2. 若用户的定制系统彻底阉割了长按小白条唤起默认助理，可在主页开启「底部小白条长按监听热区」直接接管。
+ * 底部小白条长按直接接管服务：
+ * 针对自带 Google Circle to Search 的手机（Android 14 QPR2+ 系统将小白条硬编码绑定给 Google contextual search，
+ * 而将默认数字助理分配给“底角斜上滑”）以及锁死默认助理的国产 ROM，直接在底部小白条位置挂载透明长按热区：
+ * - 开启无障碍服务后默认自动启用热区（无需二次勾选）；
+ * - 快速上滑/左右滑超过 touchSlop 立即放行，丝毫不影响系统手势回桌面或切应用；
+ * - 原地按住 320ms 即刻震动并定格全屏取词（优先复用方案 A 原生会话，若未绑定则自动走 Android 11+ 无障碍静默截屏）。
  */
 class NavBarAccessibilityService : AccessibilityService() {
 
@@ -57,11 +60,9 @@ class NavBarAccessibilityService : AccessibilityService() {
     }
 
     fun syncHotspotOverlay() {
-        val enabled = isHotspotPrefEnabled(this)
-        if (enabled) {
+        removeHotspotOverlay()
+        if (isHotspotPrefEnabled(this)) {
             attachHotspotOverlay()
-        } else {
-            removeHotspotOverlay()
         }
     }
 
@@ -70,6 +71,8 @@ class NavBarAccessibilityService : AccessibilityService() {
         val wm = windowManager ?: return
         val dm = resources.displayMetrics
         val density = dm.density
+        val showVisualHint = isVisualHintEnabled(this)
+        val triggerDelayMs = getTriggerDelayMs(this)
 
         val view = object : View(this) {
             private var downX = 0f
@@ -79,7 +82,6 @@ class NavBarAccessibilityService : AccessibilityService() {
             private val longPressRunnable = Runnable {
                 triggered = true
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                // 若原生数字助理已就绪则优先走原生会话，否则走无障碍静默截屏会话
                 if (!CircleVoiceInteractionService.triggerAssistSession()) {
                     captureScreenAndOpenOverlay()
                 }
@@ -91,14 +93,12 @@ class NavBarAccessibilityService : AccessibilityService() {
                         downX = event.rawX
                         downY = event.rawY
                         triggered = false
-                        mainHandler.postDelayed(
-                            longPressRunnable,
-                            ViewConfiguration.getLongPressTimeout().toLong()
-                        )
+                        mainHandler.postDelayed(longPressRunnable, triggerDelayMs)
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
                         if (!triggered && hypot(event.rawX - downX, event.rawY - downY) > touchSlop) {
+                            // 用户正在上滑回桌面或左右切应用，立即取消长按计时，不干扰导航手势
                             mainHandler.removeCallbacks(longPressRunnable)
                         }
                         return true
@@ -111,17 +111,22 @@ class NavBarAccessibilityService : AccessibilityService() {
                 return super.onTouchEvent(event)
             }
         }.apply {
-            // 极淡微透明胶囊指示（几乎隐形，精确贴合底部小白条区域）
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = 8f * density
-                setColor(Color.argb(8, 138, 180, 248))
+                cornerRadius = 12f * density
+                if (showVisualHint) {
+                    setColor(Color.argb(95, 66, 133, 244))
+                    setStroke((1.5f * density).toInt().coerceAtLeast(1), Color.argb(190, 138, 180, 248))
+                } else {
+                    setColor(Color.argb(3, 138, 180, 248))
+                }
             }
         }
 
+        // 覆盖底部正中央小白条手柄区域（宽 48%，高 24dp，贴底）
         val lp = WindowManager.LayoutParams(
-            (dm.widthPixels * 0.42f).toInt(),
-            (16f * density).toInt(),
+            (dm.widthPixels * 0.48f).toInt(),
+            (24f * density).toInt(),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -180,7 +185,6 @@ class NavBarAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
         }
 
-        // 截屏瞬间隐藏热区条
         barHotspotView?.visibility = View.INVISIBLE
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -228,7 +232,9 @@ class NavBarAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val PREFS_NAME = "circle_copy_prefs"
-        private const val KEY_HOTSPOT_ENABLED = "rom_bar_hotspot_enabled"
+        private const val KEY_HOTSPOT_ENABLED = "rom_bar_hotspot_enabled_v2"
+        private const val KEY_VISUAL_HINT = "rom_bar_visual_hint"
+        private const val KEY_TRIGGER_MS = "rom_bar_trigger_ms"
 
         @Volatile
         private var activeInstance: NavBarAccessibilityService? = null
@@ -242,9 +248,12 @@ class NavBarAccessibilityService : AccessibilityService() {
             return true
         }
 
+        /**
+         * 默认值为 true：用户只要去系统设置开启了本应用的无障碍服务，立即自动挂载小白条长按热区！
+         */
         fun isHotspotPrefEnabled(context: Context): Boolean {
             return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_HOTSPOT_ENABLED, false)
+                .getBoolean(KEY_HOTSPOT_ENABLED, true)
         }
 
         fun setHotspotPrefEnabled(context: Context, enabled: Boolean) {
@@ -253,6 +262,25 @@ class NavBarAccessibilityService : AccessibilityService() {
                 .putBoolean(KEY_HOTSPOT_ENABLED, enabled)
                 .apply()
             activeInstance?.syncHotspotOverlay()
+        }
+
+        fun isVisualHintEnabled(context: Context): Boolean {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_VISUAL_HINT, false)
+        }
+
+        fun setVisualHintEnabled(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_VISUAL_HINT, enabled)
+                .apply()
+            activeInstance?.syncHotspotOverlay()
+        }
+
+        fun getTriggerDelayMs(context: Context): Long {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getLong(KEY_TRIGGER_MS, 320L)
+                .coerceIn(220L, 600L)
         }
     }
 }
